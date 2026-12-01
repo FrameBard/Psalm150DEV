@@ -1554,107 +1554,109 @@ function preloadIssuePage(folder, pageNum, totalPages) {
   img.src = src;
 }
 
+const VIEWER_MIN_ZOOM = 1;
+const VIEWER_MAX_ZOOM = 4;
+
 let viewerState = {
   issue: null,
   currentPage: 1,
   totalPages: 1,
   spreadMode: true,
-  zoom: 0.8,
-  baseWidth: 0,
-  baseHeight: 0,
-  loading: false
+  zoom: 1,
+  loading: false,
+  requestId: 0
 };
 
-function ensureViewerPagesWrap(stageEl, firstImgEl) {
-  let wrap = stageEl.querySelector(".issue-viewer-pages");
-  if (!wrap) {
+function getViewerEls() {
+  const stageEl = document.getElementById("issueViewerStage");
+  let wrap = stageEl ? stageEl.querySelector(".issue-viewer-pages") : null;
+  const leftImg = document.getElementById("issuePageImage");
+  let rightImg = document.getElementById("issuePageImageRight");
+
+  // Совместимость со старой разметкой: создаём обёртку и вторую страницу при необходимости
+  if (stageEl && !wrap) {
     wrap = document.createElement("div");
     wrap.className = "issue-viewer-pages";
-    stageEl.insertBefore(wrap, firstImgEl);
+    stageEl.insertBefore(wrap, stageEl.firstChild);
   }
-  if (firstImgEl && firstImgEl.parentElement !== wrap) {
-    wrap.appendChild(firstImgEl);
+  if (wrap && leftImg && leftImg.parentElement !== wrap) {
+    wrap.insertBefore(leftImg, wrap.firstChild);
   }
-  let secondImgEl = document.getElementById("issuePageImageRight");
-  if (!secondImgEl && firstImgEl) {
-    secondImgEl = document.createElement("img");
-    secondImgEl.id = "issuePageImageRight";
-    secondImgEl.className = "issue-page-image";
-    wrap.appendChild(secondImgEl);
-  } else if (secondImgEl && secondImgEl.parentElement !== wrap) {
-    wrap.appendChild(secondImgEl);
+  if (wrap && !rightImg) {
+    rightImg = document.createElement("img");
+    rightImg.id = "issuePageImageRight";
+    rightImg.className = "issue-page-image";
+    rightImg.alt = "";
+    wrap.appendChild(rightImg);
   }
-  return { wrap, firstImgEl, secondImgEl };
+  return { stageEl, wrap, leftImg, rightImg };
 }
 
-function captureBasePagesSize(wrap) {
-  if (!wrap) return;
-  const rect = wrap.getBoundingClientRect();
-  const currentZoom = viewerState.zoom || 0.8;
-  viewerState.baseWidth = rect.width / currentZoom;
-  viewerState.baseHeight = rect.height / currentZoom;
+function isViewerZoomed() {
+  return viewerState.zoom > VIEWER_MIN_ZOOM + 0.001;
 }
 
-function applyViewerZoom(nextZoom, anchorClientX = null, anchorClientY = null) {
-  const stageEl = document.getElementById("issueViewerStage");
-  if (!stageEl) return;
-  const wrap = stageEl.querySelector(".issue-viewer-pages");
-  if (!wrap) return;
+function getVisibleViewerImages() {
+  const { leftImg, rightImg } = getViewerEls();
+  return [leftImg, rightImg].filter(
+    (img) => img && img.style.display !== "none" && img.naturalWidth > 0
+  );
+}
 
-  const clamped = Math.min(2.5, Math.max(0.5, Number(nextZoom.toFixed(2))));
-  const prevZoom = viewerState.zoom || 0.8;
+// Раскладка страниц: zoom = 1 — страница целиком помещается в окно,
+// больше 1 — увеличение с прокруткой. Размеры задаются явно (без transform),
+// поэтому прокрутка и центрирование всегда работают корректно.
+function layoutViewerPages(anchorClientX = null, anchorClientY = null) {
+  const { stageEl, wrap } = getViewerEls();
+  if (!stageEl || !wrap) return;
 
-  if (!viewerState.baseWidth || !viewerState.baseHeight) {
-    captureBasePagesSize(wrap);
-  }
+  const imgs = getVisibleViewerImages();
+  if (imgs.length === 0) return;
 
-  const rect = stageEl.getBoundingClientRect();
-  const hasAnchor =
-    typeof anchorClientX === "number" &&
-    typeof anchorClientY === "number" &&
-    !Number.isNaN(anchorClientX) &&
-    !Number.isNaN(anchorClientY);
+  const prevRect = wrap.getBoundingClientRect();
+  const stageRect = stageEl.getBoundingClientRect();
+  const hasAnchor = typeof anchorClientX === "number" && typeof anchorClientY === "number";
+  const ax = hasAnchor ? anchorClientX : stageRect.left + stageEl.clientWidth / 2;
+  const ay = hasAnchor ? anchorClientY : stageRect.top + stageEl.clientHeight / 2;
+  const relX = prevRect.width > 0 ? (ax - prevRect.left) / prevRect.width : 0.5;
+  const relY = prevRect.height > 0 ? (ay - prevRect.top) / prevRect.height : 0.5;
 
-  const viewX = hasAnchor ? anchorClientX - rect.left : stageEl.clientWidth / 2;
-  const viewY = hasAnchor ? anchorClientY - rect.top : stageEl.clientHeight / 2;
+  const styles = getComputedStyle(stageEl);
+  const padX = parseFloat(styles.paddingLeft) + parseFloat(styles.paddingRight);
+  const padY = parseFloat(styles.paddingTop) + parseFloat(styles.paddingBottom);
+  const gap = parseFloat(getComputedStyle(wrap).columnGap) || 0;
 
-  const contentX = stageEl.scrollLeft + viewX;
-  const contentY = stageEl.scrollTop + viewY;
+  const availW = Math.max(50, stageEl.clientWidth - padX - gap * (imgs.length - 1));
+  const availH = Math.max(50, stageEl.clientHeight - padY);
+  const totalAspect = imgs.reduce((sum, img) => sum + img.naturalWidth / img.naturalHeight, 0);
+  const fitH = Math.min(availH, availW / totalAspect);
+  const h = Math.floor(fitH * viewerState.zoom);
 
+  imgs.forEach((img) => {
+    img.style.height = `${h}px`;
+    img.style.width = `${Math.floor((h * img.naturalWidth) / img.naturalHeight)}px`;
+  });
+
+  stageEl.classList.toggle("is-zoomed", isViewerZoomed());
+
+  // Держим под курсором/пальцем ту же точку страницы
+  const nextRect = wrap.getBoundingClientRect();
+  stageEl.scrollLeft += nextRect.left + relX * nextRect.width - ax;
+  stageEl.scrollTop += nextRect.top + relY * nextRect.height - ay;
+}
+
+function setViewerZoom(nextZoom, anchorClientX = null, anchorClientY = null) {
+  const clamped = Math.min(VIEWER_MAX_ZOOM, Math.max(VIEWER_MIN_ZOOM, nextZoom));
+  if (Math.abs(clamped - viewerState.zoom) < 0.0001) return;
   viewerState.zoom = clamped;
-  const isZoomed = clamped > 0.81;
-  stageEl.classList.toggle("is-zoomed", isZoomed);
-
-  wrap.style.transformOrigin = isZoomed ? "0 0" : "center center";
-  wrap.style.transform = `scale(${clamped})`;
-
-  if (!isZoomed) {
-    wrap.style.width = "";
-    wrap.style.height = "";
-    wrap.style.minWidth = "";
-    wrap.style.minHeight = "";
-    stageEl.scrollLeft = 0;
-    stageEl.scrollTop = 0;
-    return;
-  }
-
-  const scaledW = Math.round(viewerState.baseWidth * clamped);
-  const scaledH = Math.round(viewerState.baseHeight * clamped);
-
-  wrap.style.width = `${viewerState.baseWidth}px`;
-  wrap.style.height = `${viewerState.baseHeight}px`;
-  wrap.style.minWidth = `${scaledW}px`;
-  wrap.style.minHeight = `${scaledH}px`;
-
-  if (clamped !== prevZoom && prevZoom > 0) {
-    const ratio = clamped / prevZoom;
-    stageEl.scrollLeft = Math.max(0, contentX * ratio - viewX);
-    stageEl.scrollTop = Math.max(0, contentY * ratio - viewY);
-  }
+  layoutViewerPages(anchorClientX, anchorClientY);
+  updateViewerUi();
 }
 
 function resetViewerZoom() {
-  applyViewerZoom(0.8);
+  viewerState.zoom = VIEWER_MIN_ZOOM;
+  layoutViewerPages();
+  updateViewerUi();
 }
 
 function isSpreadViewport() {
@@ -1717,16 +1719,19 @@ function updateViewerUi() {
   const prevBtn = document.getElementById("issuePrevPageBtn");
   const nextBtn = document.getElementById("issueNextPageBtn");
   const spreadBtn = document.getElementById("issueSpreadToggleBtn");
+  const zoomInBtn = document.getElementById("issueZoomInBtn");
+  const zoomOutBtn = document.getElementById("issueZoomOutBtn");
+  const zoomLabel = document.getElementById("issueZoomResetBtn");
+  const fsBtn = document.getElementById("issueFullscreenBtn");
 
   if (!viewerState.issue) return;
 
   const pages = getSpreadPages(viewerState.currentPage, viewerState.totalPages);
   const labelPages = pages.length === 2 ? `${pages[0]}–${pages[1]}` : `${pages[0]}`;
-  const zoomSuffix = viewerState.zoom > 0.81 ? ` · ${Math.round(viewerState.zoom * 100)}%` : "";
 
   if (titleEl) titleEl.textContent = viewerState.issue.issueTitle;
   if (pageInfoEl) {
-    pageInfoEl.textContent = `Страница ${labelPages} / ${viewerState.totalPages}${zoomSuffix}`;
+    pageInfoEl.textContent = `${labelPages} / ${viewerState.totalPages}`;
   }
   if (prevBtn) {
     prevBtn.disabled = viewerState.loading || getPrevTargetPage() === null;
@@ -1734,26 +1739,49 @@ function updateViewerUi() {
   if (nextBtn) {
     nextBtn.disabled = viewerState.loading || getNextTargetPage() === null;
   }
+  if (zoomInBtn) zoomInBtn.disabled = viewerState.zoom >= VIEWER_MAX_ZOOM - 0.001;
+  if (zoomOutBtn) zoomOutBtn.disabled = !isViewerZoomed();
+  if (zoomLabel) zoomLabel.textContent = `${Math.round(viewerState.zoom * 100)}%`;
   if (spreadBtn) {
-    if (window.innerWidth <= 768) {
-      spreadBtn.textContent = "1 стр. (экран узкий)";
-      spreadBtn.disabled = true;
-    } else {
-      spreadBtn.disabled = false;
-      spreadBtn.textContent = viewerState.spreadMode ? "1 страница" : "Разворот";
-    }
+    const narrow = window.innerWidth <= 768;
+    spreadBtn.hidden = narrow;
+    const label = viewerState.spreadMode ? "1 страница" : "Разворот";
+    const labelEl = spreadBtn.querySelector(".viewer-btn-label");
+    if (labelEl) labelEl.textContent = label;
+    else spreadBtn.textContent = label;
+    spreadBtn.title = viewerState.spreadMode ? "Показывать по одной странице" : "Показывать разворот";
   }
+  if (fsBtn) {
+    fsBtn.hidden = !document.fullscreenEnabled;
+    const isFs = Boolean(document.fullscreenElement);
+    fsBtn.title = isFs ? "Выйти из полноэкранного режима" : "На весь экран";
+    fsBtn.setAttribute("aria-label", fsBtn.title);
+  }
+}
+
+function setViewerImage(img, src, alt) {
+  return new Promise((resolve) => {
+    if (!img) {
+      resolve(false);
+      return;
+    }
+    img.onload = () => resolve(true);
+    img.onerror = () => resolve(false);
+    img.alt = alt;
+    img.style.display = "block";
+    img.src = src;
+    if (img.complete && img.naturalWidth > 0) resolve(true);
+  });
 }
 
 async function showIssuePage(pageNum) {
   const modal = document.getElementById("issueViewerModal");
-  const stageEl = document.getElementById("issueViewerStage");
-  const firstImgEl = document.getElementById("issuePageImage");
   const statusEl = document.getElementById("issueViewerStatus");
-  if (!modal || !stageEl || !firstImgEl || !viewerState.issue) return;
-
+  const { stageEl, wrap, leftImg, rightImg } = getViewerEls();
+  if (!modal || !stageEl || !wrap || !leftImg || !viewerState.issue) return;
   if (pageNum < 1 || pageNum > viewerState.totalPages) return;
 
+  const requestId = ++viewerState.requestId;
   viewerState.loading = true;
   updateViewerUi();
   if (statusEl) statusEl.textContent = "Загрузка страницы...";
@@ -1766,59 +1794,35 @@ async function showIssuePage(pageNum) {
       return { page: p, src, exists };
     })
   );
+  if (requestId !== viewerState.requestId) return;
 
   const available = checks.filter((item) => item.exists);
   if (available.length > 0) {
     viewerState.currentPage = targetPages[0];
+    const title = viewerState.issue.issueTitle;
 
-    const { wrap, secondImgEl } = ensureViewerPagesWrap(stageEl, firstImgEl);
+    stageEl.classList.toggle("spread-mode", available.length === 2);
 
-    const activeSpread = isSpreadViewport() && available.length === 2;
-    stageEl.classList.toggle("spread-mode", isSpreadViewport());
-    stageEl.classList.toggle("single-slot", !activeSpread);
-
-    const leftItem = available[0];
-    preloadedPageCache.add(leftItem.src);
-    firstImgEl.src = leftItem.src;
-    firstImgEl.alt = `${viewerState.issue.issueTitle} — страница ${leftItem.page}`;
-    firstImgEl.style.display = "block";
-
-    if (secondImgEl) {
-      if (activeSpread) {
-        const rightItem = available[1];
-        preloadedPageCache.add(rightItem.src);
-        secondImgEl.src = rightItem.src;
-        secondImgEl.alt = `${viewerState.issue.issueTitle} — страница ${rightItem.page}`;
-        secondImgEl.style.display = "block";
-      } else {
-        secondImgEl.removeAttribute("src");
-        secondImgEl.style.display = "none";
-      }
-    }
-
-    await new Promise((resolve) => requestAnimationFrame(resolve));
-    captureBasePagesSize(wrap);
-    await new Promise((resolve) => requestAnimationFrame(resolve));
-
-    const savedZoom = viewerState.zoom || 0.8;
-    viewerState.baseWidth = 0;
-    viewerState.baseHeight = 0;
-    applyViewerZoom(0.8);
-    captureBasePagesSize(wrap);
-    if (savedZoom > 0.81) {
-      applyViewerZoom(savedZoom);
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-      const stageRect = stageEl.getBoundingClientRect();
-      const imgRect = firstImgEl.getBoundingClientRect();
-      stageEl.scrollLeft = Math.max(
-        0,
-        stageEl.scrollLeft + (imgRect.left - stageRect.left)
+    const loads = [
+      setViewerImage(leftImg, available[0].src, `${title} — страница ${available[0].page}`)
+    ];
+    if (available[1]) {
+      loads.push(
+        setViewerImage(rightImg, available[1].src, `${title} — страница ${available[1].page}`)
       );
-      stageEl.scrollTop = Math.max(
-        0,
-        stageEl.scrollTop + (imgRect.top - stageRect.top)
-      );
+    } else if (rightImg) {
+      rightImg.removeAttribute("src");
+      rightImg.style.display = "none";
     }
+    available.forEach((item) => preloadedPageCache.add(item.src));
+
+    await Promise.all(loads);
+    if (requestId !== viewerState.requestId) return;
+
+    layoutViewerPages();
+    // Новая страница всегда открывается с верхнего края (по горизонтали — по центру)
+    stageEl.scrollTop = 0;
+    stageEl.scrollLeft = (stageEl.scrollWidth - stageEl.clientWidth) / 2;
 
     if (statusEl) statusEl.textContent = "";
     preloadForCurrentView(
@@ -1846,10 +1850,9 @@ async function openIssueViewer(issueId) {
     currentPage: 1,
     totalPages: Number(issue.totalPages) || 1,
     spreadMode: window.innerWidth > 768,
-    zoom: 0.8,
-    baseWidth: 0,
-    baseHeight: 0,
-    loading: false
+    zoom: VIEWER_MIN_ZOOM,
+    loading: false,
+    requestId: viewerState.requestId || 0
   };
 
   modal.classList.add("open");
@@ -1863,8 +1866,8 @@ function closeIssueViewer() {
   const modal = document.getElementById("issueViewerModal");
   if (!modal) return;
 
-  resetViewerZoom();
-  modal.classList.remove("topbar-visible");
+  viewerState.requestId += 1;
+  viewerState.zoom = VIEWER_MIN_ZOOM;
 
   if (document.fullscreenElement) {
     document.exitFullscreen().catch(() => {});
@@ -1877,7 +1880,7 @@ function closeIssueViewer() {
 
 function toggleViewerFullscreen() {
   const modal = document.getElementById("issueViewerModal");
-  if (!modal) return;
+  if (!modal || !document.fullscreenEnabled) return;
 
   if (!document.fullscreenElement) {
     modal.requestFullscreen().catch(() => {});
@@ -1886,43 +1889,36 @@ function toggleViewerFullscreen() {
   }
 }
 
+function goToViewerPage(target) {
+  if (target === null || viewerState.loading) return;
+  showIssuePage(target);
+}
+
 function initIssueViewer() {
   const modal = document.getElementById("issueViewerModal");
-  if (!modal) return;
+  // Защита от повторной инициализации (иначе обработчики срабатывают дважды)
+  if (!modal || modal.dataset.viewerReady === "1") return;
+  modal.dataset.viewerReady = "1";
 
-  const stageEl = document.getElementById("issueViewerStage");
-  const topbarEl = modal.querySelector(".issue-viewer-topbar");
+  const { stageEl } = getViewerEls();
   const prevBtn = document.getElementById("issuePrevPageBtn");
   const nextBtn = document.getElementById("issueNextPageBtn");
   const spreadBtn = document.getElementById("issueSpreadToggleBtn");
   const closeBtn = document.getElementById("issueCloseViewerBtn");
   const fsBtn = document.getElementById("issueFullscreenBtn");
+  const zoomInBtn = document.getElementById("issueZoomInBtn");
+  const zoomOutBtn = document.getElementById("issueZoomOutBtn");
+  const zoomResetBtn = document.getElementById("issueZoomResetBtn");
 
-  modal.addEventListener("mousemove", (event) => {
-    if (!modal.classList.contains("open")) return;
-    const nearTop = event.clientY <= 52;
-    const insideTopbar = topbarEl ? topbarEl.contains(event.target) : false;
-    const hasFocusInside = topbarEl ? topbarEl.contains(document.activeElement) : false;
-    modal.classList.toggle("topbar-visible", nearTop || insideTopbar || hasFocusInside);
-  });
+  const ZOOM_STEP = 1.25;
 
-  modal.addEventListener("mouseleave", () => {
-    modal.classList.remove("topbar-visible");
-  });
-
-  if (prevBtn) {
-    prevBtn.addEventListener("click", () => {
-      const target = getPrevTargetPage();
-      if (target !== null) showIssuePage(target);
-    });
-  }
-
-  if (nextBtn) {
-    nextBtn.addEventListener("click", () => {
-      const target = getNextTargetPage();
-      if (target !== null) showIssuePage(target);
-    });
-  }
+  if (prevBtn) prevBtn.addEventListener("click", () => goToViewerPage(getPrevTargetPage()));
+  if (nextBtn) nextBtn.addEventListener("click", () => goToViewerPage(getNextTargetPage()));
+  if (zoomInBtn) zoomInBtn.addEventListener("click", () => setViewerZoom(viewerState.zoom * ZOOM_STEP));
+  if (zoomOutBtn) zoomOutBtn.addEventListener("click", () => setViewerZoom(viewerState.zoom / ZOOM_STEP));
+  if (zoomResetBtn) zoomResetBtn.addEventListener("click", resetViewerZoom);
+  if (closeBtn) closeBtn.addEventListener("click", closeIssueViewer);
+  if (fsBtn) fsBtn.addEventListener("click", toggleViewerFullscreen);
 
   if (spreadBtn) {
     spreadBtn.addEventListener("click", () => {
@@ -1936,49 +1932,40 @@ function initIssueViewer() {
     });
   }
 
-  if (closeBtn) {
-    closeBtn.addEventListener("click", closeIssueViewer);
-  }
-
-  if (fsBtn) {
-    fsBtn.addEventListener("click", toggleViewerFullscreen);
-  }
+  document.addEventListener("fullscreenchange", () => {
+    updateViewerUi();
+    // Размер окна меняется — пересчитываем, когда браузер закончит переход
+    requestAnimationFrame(() => layoutViewerPages());
+  });
 
   if (stageEl) {
+    // Ctrl/⌘ + колесо или щипок на тачпаде — зум; обычное колесо — прокрутка.
+    // Пока страница не увеличена (прокручивать нечего), колесо тоже увеличивает.
     stageEl.addEventListener(
       "wheel",
       (event) => {
         if (!modal.classList.contains("open")) return;
-        const shouldZoom =
-          event.ctrlKey || event.metaKey || event.altKey || viewerState.zoom > 0.81;
-        if (!shouldZoom) return;
+        const wantsZoom = event.ctrlKey || event.metaKey || !isViewerZoomed();
+        if (!wantsZoom) return;
+        if (!isViewerZoomed() && event.deltaY > 0 && !event.ctrlKey && !event.metaKey) return;
 
         event.preventDefault();
-        const rawStep = Math.abs(event.deltaY) > 40 ? 0.04 : 0.02;
-        const step = event.deltaY < 0 ? rawStep : -rawStep;
-        let nextZoom = viewerState.zoom + step;
-        if (viewerState.zoom <= 0.81 && event.deltaY < 0) {
-          nextZoom = 0.85;
-        }
-        if (nextZoom < 0.5) {
-          resetViewerZoom();
-        } else {
-          applyViewerZoom(nextZoom, event.clientX, event.clientY);
-        }
-        updateViewerUi();
+        const delta = Math.max(-100, Math.min(100, event.deltaY));
+        const factor = Math.exp(-delta * (event.ctrlKey ? 0.01 : 0.002));
+        setViewerZoom(viewerState.zoom * factor, event.clientX, event.clientY);
       },
       { passive: false }
     );
 
     stageEl.addEventListener("dblclick", (event) => {
-      if (viewerState.zoom > 0.81) {
+      if (isViewerZoomed()) {
         resetViewerZoom();
       } else {
-        applyViewerZoom(1.35, event.clientX, event.clientY);
+        setViewerZoom(2, event.clientX, event.clientY);
       }
-      updateViewerUi();
     });
 
+    // Перетаскивание увеличенной страницы мышью
     let isPanning = false;
     let panStartX = 0;
     let panStartY = 0;
@@ -1986,10 +1973,8 @@ function initIssueViewer() {
     let panScrollTop = 0;
 
     stageEl.addEventListener("mousedown", (event) => {
-      if (event.button !== 0) return;
-      if (viewerState.zoom <= 0.81) return;
-      if (!event.target.closest(".issue-viewer-pages")) return;
-
+      if (event.button !== 0 || !isViewerZoomed()) return;
+      event.preventDefault();
       isPanning = true;
       stageEl.classList.add("is-dragging");
       panStartX = event.clientX;
@@ -2000,10 +1985,8 @@ function initIssueViewer() {
 
     window.addEventListener("mousemove", (event) => {
       if (!isPanning) return;
-      const dx = event.clientX - panStartX;
-      const dy = event.clientY - panStartY;
-      stageEl.scrollLeft = Math.max(0, panScrollLeft - dx);
-      stageEl.scrollTop = Math.max(0, panScrollTop - dy);
+      stageEl.scrollLeft = panScrollLeft - (event.clientX - panStartX);
+      stageEl.scrollTop = panScrollTop - (event.clientY - panStartY);
     });
 
     window.addEventListener("mouseup", () => {
@@ -2012,70 +1995,97 @@ function initIssueViewer() {
       stageEl.classList.remove("is-dragging");
     });
 
+    // Сенсорные жесты: щипок двумя пальцами — зум, свайп — листание (без увеличения)
+    let pinchStartDist = 0;
+    let pinchStartZoom = 1;
     let touchStartX = 0;
     let touchStartY = 0;
     let isSwiping = false;
+    let lastTapTime = 0;
+
+    const touchDist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+    const touchMid = (t) => ({
+      x: (t[0].clientX + t[1].clientX) / 2,
+      y: (t[0].clientY + t[1].clientY) / 2
+    });
 
     stageEl.addEventListener(
       "touchstart",
       (event) => {
         if (!modal.classList.contains("open")) return;
-        if (viewerState.zoom > 0.81) return;
-        if (event.touches.length !== 1) return;
-
-        touchStartX = event.touches[0].clientX;
-        touchStartY = event.touches[0].clientY;
-        isSwiping = true;
+        if (event.touches.length === 2) {
+          isSwiping = false;
+          pinchStartDist = touchDist(event.touches);
+          pinchStartZoom = viewerState.zoom;
+          return;
+        }
+        if (event.touches.length === 1) {
+          touchStartX = event.touches[0].clientX;
+          touchStartY = event.touches[0].clientY;
+          isSwiping = !isViewerZoomed();
+        }
       },
       { passive: true }
     );
 
     stageEl.addEventListener(
+      "touchmove",
+      (event) => {
+        if (event.touches.length === 2 && pinchStartDist > 0) {
+          event.preventDefault();
+          const mid = touchMid(event.touches);
+          setViewerZoom(pinchStartZoom * (touchDist(event.touches) / pinchStartDist), mid.x, mid.y);
+        }
+      },
+      { passive: false }
+    );
+
+    stageEl.addEventListener(
       "touchend",
       (event) => {
-        if (!isSwiping) return;
+        if (event.touches.length < 2) pinchStartDist = 0;
+        if (!isSwiping || event.touches.length > 0) return;
         isSwiping = false;
-
-        if (!modal.classList.contains("open")) return;
-        if (viewerState.zoom > 0.81) return;
+        if (!modal.classList.contains("open") || isViewerZoomed()) return;
         if (!event.changedTouches || event.changedTouches.length === 0) return;
 
-        const touchEndX = event.changedTouches[0].clientX;
-        const touchEndY = event.changedTouches[0].clientY;
-        const dx = touchEndX - touchStartX;
-        const dy = touchEndY - touchStartY;
+        const t = event.changedTouches[0];
+        const dx = t.clientX - touchStartX;
+        const dy = t.clientY - touchStartY;
+
+        // Двойной тап — увеличить
+        if (Math.abs(dx) < 10 && Math.abs(dy) < 10) {
+          const now = Date.now();
+          if (now - lastTapTime < 300) {
+            lastTapTime = 0;
+            setViewerZoom(2, t.clientX, t.clientY);
+          } else {
+            lastTapTime = now;
+          }
+          return;
+        }
 
         if (Math.abs(dx) < 55 || Math.abs(dx) <= Math.abs(dy) * 1.2) return;
-
-        if (dx < 0) {
-          const target = getNextTargetPage();
-          if (target !== null) showIssuePage(target);
-        } else {
-          const target = getPrevTargetPage();
-          if (target !== null) showIssuePage(target);
-        }
+        goToViewerPage(dx < 0 ? getNextTargetPage() : getPrevTargetPage());
       },
       { passive: true }
     );
   }
 
+  let resizeTimer = null;
   window.addEventListener("resize", () => {
-    if (viewerState.issue && modal.classList.contains("open")) {
-      if (viewerState.zoom <= 0.81) {
+    if (!viewerState.issue || !modal.classList.contains("open")) return;
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      const visible = getSpreadPages(viewerState.currentPage, viewerState.totalPages);
+      const shown = getVisibleViewerImages().length;
+      if (visible.length !== shown) {
         showIssuePage(viewerState.currentPage);
       } else {
-        const stageEl = document.getElementById("issueViewerStage");
-        const wrap = stageEl ? stageEl.querySelector(".issue-viewer-pages") : null;
-        if (wrap) {
-          const activeZoom = viewerState.zoom;
-          viewerState.baseWidth = 0;
-          viewerState.baseHeight = 0;
-          applyViewerZoom(0.8);
-          captureBasePagesSize(wrap);
-          applyViewerZoom(activeZoom);
-        }
+        layoutViewerPages();
+        updateViewerUi();
       }
-    }
+    }, 120);
   });
 
   document.querySelectorAll("[data-open-issue]").forEach((el) => {
@@ -2089,20 +2099,28 @@ function initIssueViewer() {
   document.addEventListener("keydown", (event) => {
     if (!modal.classList.contains("open")) return;
     if (event.key === "Escape") {
-      if (viewerState.zoom > 0.81) {
+      if (document.fullscreenElement) return; // браузер сам выйдет из полноэкранного режима
+      if (isViewerZoomed()) {
         resetViewerZoom();
-        updateViewerUi();
       } else {
         closeIssueViewer();
       }
-    }
-    if (event.key === "ArrowLeft") {
-      const target = getPrevTargetPage();
-      if (target !== null) showIssuePage(target);
-    }
-    if (event.key === "ArrowRight") {
-      const target = getNextTargetPage();
-      if (target !== null) showIssuePage(target);
+    } else if (event.key === "ArrowLeft" && !isViewerZoomed()) {
+      goToViewerPage(getPrevTargetPage());
+    } else if (event.key === "ArrowRight" && !isViewerZoomed()) {
+      goToViewerPage(getNextTargetPage());
+    } else if (event.key === "PageUp") {
+      goToViewerPage(getPrevTargetPage());
+    } else if (event.key === "PageDown") {
+      goToViewerPage(getNextTargetPage());
+    } else if (event.key === "+" || event.key === "=") {
+      event.preventDefault();
+      setViewerZoom(viewerState.zoom * ZOOM_STEP);
+    } else if (event.key === "-") {
+      event.preventDefault();
+      setViewerZoom(viewerState.zoom / ZOOM_STEP);
+    } else if (event.key === "0") {
+      resetViewerZoom();
     }
   });
 }
